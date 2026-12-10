@@ -247,20 +247,24 @@ In a gradient-based optimization, typically only the first gradient step will
 compile kernels (causing either soft or hard misses), which are subsequently
 reused many times.
 
-The location of the on-disk cache depends on the backend, operating system, and
-type of kernel. It can be found in the following location (where ``~`` refers
-to the user's home directory):
+Dr.Jit stores its on-disk cache in a single directory (where ``~`` refers to
+the user's home directory):
+
+- **Linux** and **macOS**: ``~/.drjit``
+- **Windows**: ``~\AppData\Local\Temp\drjit``
+
+The contents of this directory depend on the backend and type of kernel:
 
 1. **LLVM Backend**:
 
-   - **Linux** and **macOS**: ``~/.drjit/*.llvm.bin``
-   - **Windows**: ``~\AppData\Local\Temp\drjit\*.llvm.bin``
+   Compiled kernels are stored in files named after a hash of their contents,
+   with the extension ``.o.lz4`` on Linux and macOS and ``.obj.lz4`` on
+   Windows.
 
-1. **CUDA Backend**:
+2. **CUDA Backend**:
 
    The CUDA environment already provides an on-disk kernel caching mechanism,
    which is reused by Dr.Jit. The cache files can be found here:
-
 
    - **Linux**: ``~/.nv/ComputeCache\*``
    - **Windows**: ``~\AppData\Roaming\NVIDIA\ComputeCache\*``
@@ -268,14 +272,40 @@ to the user's home directory):
    Kernels that perform hardware-accelerated ray tracing go through a different
    compilation pipeline named `OptiX
    <https://developer.nvidia.com/rtx/ray-tracing/optix>`__. In this case, they
-   are cached in a single file at the following location:
+   are cached in a single file named ``optix7cache.db`` within the Dr.Jit cache
+   directory.
 
-   - **Linux**: ``~/.drjit/optix7cache.db``
-   - **Windows**: ``~\AppData\Local\Temp\drjit\optix7cache.db``
+3. **Metal Backend**:
 
-The Metal backend does not currently persist compiled kernels to disk. Its
-kernels are retained in an in-memory cache that benefits repeated computation
-within a session, but a new session always recompiles them from scratch.
+   Dr.Jit maintains its own cache instead of relying on the system-wide Metal
+   shader cache. Its entries use the extensions ``.air.metallib.lz4``,
+   ``.func.metallib.lz4``, and ``.pso.metallib.lz4``.
+
+The section on :ref:`inspecting compiled kernels <inspect_kernels>` explains
+the format of these files and how to decompress and examine them.
+
+.. _cache_config:
+
+Cache configuration
+~~~~~~~~~~~~~~~~~~~
+
+The following environment variables control the behavior of the on-disk cache
+maintained by Dr.Jit. They do not affect the CUDA compute cache, which NVIDIA's
+driver manages separately.
+
+- ``DRJIT_CACHE_DIR``: overrides the default cache directory. The OptiX cache
+  database follows this location as well.
+
+- ``DRJIT_CACHE_MAXSIZE``: the maximum size of the cache directory (``1G``,
+  i.e. 1 GiB, by default). Dr.Jit evicts the least recently used entries once
+  the directory exceeds this bound. Set the variable to ``0`` to disable
+  eviction and let the cache grow without limit.
+
+- ``DRJIT_CACHE_VERBOSE``: set this to ``1`` to print a summary of each
+  eviction pass.
+
+Eviction happens on a background thread spawned on demand, at most once per
+hour.
 
 Analyzing JIT behavior
 ----------------------
@@ -414,15 +444,15 @@ end up dominating the computation time and lead to poor device utilization.
 Here, it would have been better to compile a single kernel that can handle
 any possible value of ``i``.
 
-To do so, use the function :py:func:`dr.opaque() <drjit.opaque>`, which creates
-an evaluated variable containing the given constant. With this change, the
-counter is no longer a literal constant, which collapses all loop iterations to
-a single consistent cache entry.
+To do so, use the function :py:func:`dr.opaque() <drjit.opaque>`, which returns
+an opaque copy of its argument. With this change, the counter is no longer a
+literal constant, which collapses all loop iterations to a single consistent
+cache entry.
 
 .. code-block:: python
 
    for i in range(1000):
-       i2 = dr.opaque(Int, i)
+       i2 = dr.opaque(Int(i))
        y = f(y, i2)
        dr.eval(y)
 
@@ -430,7 +460,7 @@ Alternatively, the following also works
 
 .. code-block:: python
 
-   i = dr.opaque(Int, 0)
+   i = dr.opaque(Int(0))
    for _ in range(1000):
        y = f(y, i)
        i += 1

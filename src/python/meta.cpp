@@ -14,7 +14,8 @@
 #include <nanobind/ndarray.h>
 #include <tsl/robin_map.h>
 #include <drjit-core/hash.h>
-#include <xxh3.h>
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 #include <cstring>
 
 /// Check if the given metadata record is valid
@@ -268,6 +269,9 @@ ArrayMeta meta_get(nb::handle h) noexcept {
     } else if (h.is_none() || nb::type_check(tp)) {
         m.type = (uint8_t) VarType::UInt32;
         m.is_class = true;
+    } else if (PyIndex_Check(h.ptr())) {
+        // Last resort for other int-convertible objects (e.g. enums)
+        m.type = (uint8_t) VarType::BaseInt;
     } else {
         m.is_valid = false;
     }
@@ -316,12 +320,12 @@ struct PromoteKeyHasher {
             return r.low64 ^ r.high64;
         };
 
-        uint64_t a = mix((uint64_t) (uintptr_t) k.tp[0] ^ PRIME64_1,
-                         (uint64_t) (uintptr_t) k.tp[1] ^ PRIME64_2);
-        uint64_t b = mix((uint64_t) (uintptr_t) k.tp[2] ^ PRIME64_3,
-                         (uint64_t) k.flags             ^ PRIME64_4);
+        uint64_t a = mix((uint64_t) (uintptr_t) k.tp[0] ^ XXH_PRIME64_1,
+                         (uint64_t) (uintptr_t) k.tp[1] ^ XXH_PRIME64_2);
+        uint64_t b = mix((uint64_t) (uintptr_t) k.tp[2] ^ XXH_PRIME64_3,
+                         (uint64_t) k.flags             ^ XXH_PRIME64_4);
 
-        return (size_t) mix(a ^ b, PRIME64_5);
+        return (size_t) mix(a ^ b, XXH_PRIME64_5);
     }
 };
 struct PromoteVal { nb::handle h[3]; };
@@ -472,15 +476,9 @@ void promote(nb::object *o, size_t n, bool select) {
                 }
             }
 
-            PyObject *args[2];
-            args[0] = nullptr;
-            args[1] = o[i].ptr();
+            nb::object res = call_one_arg(h2, o[i]);
 
-            PyObject *res =
-                PyObject_Vectorcall(h2.ptr(), args + 1,
-                              PY_VECTORCALL_ARGUMENTS_OFFSET | 1, nullptr);
-
-            if (NB_UNLIKELY(!res)) {
+            if (NB_UNLIKELY(!res.is_valid())) {
                 nb::str type_name_i = nb::type_name(o[i].type()),
                         type_name_o = nb::type_name(h2);
 
@@ -488,7 +486,7 @@ void promote(nb::object *o, size_t n, bool select) {
                           type_name_i.c_str(), type_name_o.c_str());
             }
 
-            o[i] = nb::steal(res);
+            o[i] = std::move(res);
         }
     }
 }

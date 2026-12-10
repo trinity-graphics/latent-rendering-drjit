@@ -382,6 +382,10 @@ def test08_prefix_sum(t):
     assert dr.all(dr.prefix_sum(x) == [0, 3, 6, 9])
     assert dr.all(dr.cumsum(x) == [3, 6, 9, 12])
 
+    A = m.TensorXf([[1, 2, 3], [4, 5, 6]])
+    assert dr.all(dr.cumsum(A, axis=(0, 1)) == m.TensorXf([[1, 3, 6], [5, 12, 21]]))
+    assert dr.all(dr.prefix_sum(A, axis=(0, 1)) == m.TensorXf([[0, 0, 0], [0, 1, 3]]))
+
 
 @pytest.test_arrays('shape=(*), bool')
 def test09_compress(t):
@@ -433,6 +437,42 @@ def test11_count(t):
     assert dr.count((True, False)) == 1
     assert dr.count(m.TensorXb([True, False, True])) == 2
     assert dr.count(m.Array3b([True, False, True])) == 2
+
+
+@pytest.test_arrays('shape=(3, *), bool')
+def test11a_count_nested(t):
+    m = sys.modules[t.__module__]
+    u = dr.uint32_array_t(t)
+    i = dr.uint32_array_t(dr.value_t(t))
+
+    v = t([True,  False, False, True ],
+          [False, False, True,  False],
+          [False, True,  False, False])
+
+    assert dr.all(dr.count(v) == i(1, 1, 1, 1))
+    assert type(dr.count(v)) is i
+    assert dr.all(dr.count(v, axis=0) == i(1, 1, 1, 1))
+    assert dr.all(dr.count(v, axis=1) == u(2, 1, 1), axis=None)
+    assert dr.count(v, axis=None) == i(4)
+    assert dr.count(v, axis=(0, 1)) == i(4)
+    assert dr.all(dr.count(v, axis=()) == u([1, 0, 0, 1],
+                                            [0, 0, 1, 0],
+                                            [0, 1, 0, 0]), axis=None)
+
+    # Reductions of a nested Python list along all axes
+    assert dr.count([[True, False], [True, True]], axis=None) == 3
+
+    # Tensors, including axes other than the outermost one
+    tn = m.TensorXb([[True, False], [True, True]])
+    assert dr.all(dr.count(tn, axis=0) == [2, 1])
+    assert dr.all(dr.count(tn, axis=1) == [1, 2])
+    assert dr.count(tn, axis=None) == 3
+    assert dr.all(dr.count(tn, axis=1, keepdims=True) == m.TensorXu([[1], [2]]))
+
+    t3 = m.TensorXb([True, False, True, True, False, False, True, False], (2, 2, 2))
+    assert dr.count(t3, axis=None) == 4
+    assert dr.all(dr.count(t3, axis=(0, 2)) == m.TensorXu([1, 3], (2,)))
+    assert dr.all(dr.count(t3, axis=2) == m.TensorXu([1, 2, 0, 1], (2, 2)), axis=None)
 
 
 @pytest.test_arrays('shape=(*), float32, jit, -is_diff')
@@ -843,3 +883,476 @@ def test28_permutation_tensor(t):
         ((3, 5, 2, 4), 0), ((3, 5, 2, 4), 1), ((3, 5, 2, 4), 2), ((3, 5, 2, 4), 3),
     ]:
         check(shape, axis)
+
+
+# Lower median oracle: the element at sorted rank (n - 1) // 2.
+def _lower_median(x_np, axis=None, keepdims=False):
+    import numpy as np
+    return np.quantile(x_np, 0.5, axis=axis, method='lower', keepdims=keepdims)
+
+
+@pytest.test_arrays('jit, float32, shape=(*)')
+def test29_median_1d(t):
+    np = pytest.importorskip("numpy")
+
+    # The lower median preserves the element type (an existing element is
+    # selected), so it works identically across float and integer types.
+    for arr_t in (t, dr.float64_array_t(t), dr.int32_array_t(t)):
+        for x in ([3, 1, 4, 1, 5, 9, 2],          # odd  -> central element
+                  [3, 1, 4, 1, 5, 9, 2, 6],       # even -> lower of the two
+                  [42],                           # n=1
+                  [2, 1]):                         # n=2
+            x_np = np.array(x)
+            assert dr.median(arr_t(x))[0] == _lower_median(x_np)
+            assert dr.median(arr_t(x), axis=None)[0] == _lower_median(x_np)
+
+    # The result keeps the input element type, including for integers.
+    i32 = dr.int32_array_t(t)
+    assert dr.median(i32([1, 2, 3, 4]))[0] == 2   # lower of (2, 3), exact int
+
+    # return_index gives the position of the selected element
+    x = t([3, 1, 4, 1, 5, 9, 2, 6])
+    v, idx = dr.median(x, return_index=True)
+    assert v[0] == _lower_median(x.numpy())
+    assert dr.gather(t, x, idx)[0] == v[0]
+
+    # Python iterables and scalars fall back to a sorted-list median
+    assert dr.median([3, 1, 2]) == _lower_median(np.array([3, 1, 2]))
+    assert dr.median([3, 1, 2, 4]) == _lower_median(np.array([3, 1, 2, 4]))
+    v, idx = dr.median([3, 1, 2, 4], return_index=True)
+    assert v == 2 and idx == 2
+    assert dr.median(7.0) == 7.0
+
+
+@pytest.test_arrays('is_tensor, jit, float32')
+def test30_median_tensor(t):
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(42)
+
+    def check(shape, axis, keepdims):
+        x_np = rng.standard_normal(shape).astype(np.float32)
+        x_dr = t(x_np)
+        a = dr.median(x_dr, axis=axis, keepdims=keepdims)
+        e = _lower_median(x_np, axis=axis, keepdims=keepdims)
+        assert a.shape == e.shape, f'shape mismatch shape={shape} axis={axis} keepdims={keepdims}'
+        assert dr.allclose(a, e), f'value mismatch shape={shape} axis={axis} keepdims={keepdims}'
+
+    import itertools
+    for shape in [(4, 6), (7, 11), (3, 4, 5), (2, 3, 7)]:
+        ndim = len(shape)
+        axes = [None, -1, *range(ndim)]
+        for r in range(2, ndim + 1):
+            axes += itertools.combinations(range(ndim), r)
+        for axis in axes:
+            for keepdims in (False, True):
+                check(shape, axis, keepdims)
+
+    # return_index along a single axis yields along-axis indices that
+    # reproduce the median values via take_along_axis.
+    x_np = rng.standard_normal((4, 6)).astype(np.float32)
+    x_dr = t(x_np)
+    for axis in (0, 1, -1):
+        v, idx = dr.median(x_dr, axis=axis, keepdims=True, return_index=True)
+        picked = np.take_along_axis(x_np, idx.numpy(), axis=axis)
+        assert np.array_equal(picked, v.numpy()), f'return_index mismatch axis={axis}'
+
+
+@pytest.test_arrays('jit, float32, shape=(*), is_diff')
+def test31_median_ad(t):
+    # The lower median selects a single input element, so the gradient is
+    # 1.0 on that element and 0.0 elsewhere (odd and even alike).
+
+    x = t([3, 1, 4, 1, 5, 9, 2])  # sorted central value is 3 (index 0)
+    dr.enable_grad(x)
+    m = dr.median(x)
+    dr.backward(m)
+    assert dr.allclose(x.grad, [1, 0, 0, 0, 0, 0, 0])
+
+    # Even count: lower median is 3 (index 0), the lower of {3, 4}
+    y = t([3, 1, 4, 1, 5, 9, 2, 6])
+    dr.enable_grad(y)
+    m = dr.median(y)
+    dr.backward(m)
+    assert dr.allclose(y.grad, [1, 0, 0, 0, 0, 0, 0, 0])
+
+
+@pytest.test_arrays('jit, float32, shape=(*)')
+def test32_median_where(t):
+    np = pytest.importorskip("numpy")
+    Bool = dr.mask_t(t)
+    Int32 = dr.int32_array_t(t)
+
+    x = t([3, 1, 4, 1, 5, 9, 2, 6])
+    a = Bool([True, False, True, True, False, True, False, True])
+    v, idx = dr.median(x, where=a, return_index=True)
+    assert v[0] == _lower_median(x.numpy()[a.numpy()])
+    assert dr.gather(t, x, idx)[0] == v[0]
+
+    # Inactive elements never leak in, even if they would sort first or last
+    y = Int32([-2**31, 7, 2**31 - 1, 3, 0])
+    assert dr.median(y, where=Bool([False, True, False, True, True]))[0] == 3
+    z = t([dr.inf, dr.nan, 2.0, dr.inf, 1.0])
+    assert dr.median(z, where=Bool([True, False, True, True, True]))[0] == 2.0
+
+    # Nothing active: NaN for floats, 0 for integers
+    assert dr.isnan(dr.median(x, where=Bool(False)))[0]
+    assert dr.median(y, where=Bool(False))[0] == 0
+
+    # Tensors take a mask of the same shape and reduce along the given axes
+    T = dr.tensor_t(t)
+    x_np = np.arange(12, dtype=np.float32).reshape(3, 4)
+    a_np = np.array([[1, 0, 1, 1], [0, 0, 0, 0], [1, 1, 1, 0]], dtype=bool)
+    x_dr, a_dr = T(x_np), dr.mask_t(T)(a_np)
+    r = dr.median(x_dr, axis=1, where=a_dr).numpy()
+    assert np.array_equal(r[[0, 2]], [2, 9]) and np.isnan(r[1])
+    assert np.array_equal(dr.median(x_dr, axis=0, where=a_dr).numpy(), [0, 9, 2, 3])
+    assert dr.median(x_dr, axis=None, where=a_dr) == _lower_median(x_np[a_np])
+    with pytest.raises(RuntimeError, match='shape'):
+        dr.median(x_dr, where=dr.mask_t(T)(a_np.T))
+
+    # Python iterables
+    assert dr.median([3, 1, 2, 4], where=[True, False, True, True]) == 3
+
+
+@pytest.test_arrays('jit, float32, shape=(*)')
+def test33_sort_small_blocks(t):
+    # Blocks up to _RANK_SORT_MAX_BLOCK use the rank-counting sort, larger
+    # ones the radix sort. Both must agree with a stable NumPy sort.
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(7)
+    Bool = dr.mask_t(t)
+    u64 = dr.uint64_array_t(t)
+    T = dr.tensor_t(t)
+    limit = dr._RANK_SORT_MAX_BLOCK
+
+    for cols in (2, 3, 8, 37, limit, limit + 1):
+        rows = 500
+        x_np = rng.integers(0, 10, size=(rows, cols)).astype(np.float32)
+        x_dr = T(x_np)
+        s_np = np.sort(x_np, axis=1, kind='stable')
+        assert np.array_equal(dr.sort(x_dr, axis=1).numpy(), s_np)
+        assert np.array_equal(dr.sort(x_dr, axis=1, descending=True).numpy(),
+                              np.flip(s_np, axis=1))
+        idx = dr.argsort(x_dr, axis=1).numpy()
+        assert np.array_equal(idx, np.argsort(x_np, axis=1, kind='stable'))
+
+        a_np = rng.random((rows, cols)) < 0.5
+        m = dr.median(x_dr, axis=1, where=dr.mask_t(T)(a_np)).numpy()
+        for i in range(rows):
+            sel = x_np[i][a_np[i]]
+            if len(sel):
+                assert m[i] == np.sort(sel)[(len(sel) - 1) // 2]
+            else:
+                assert np.isnan(m[i])
+
+    # 64-bit keys through the rank path, flat array as a single block
+    x64 = rng.integers(0, 2**63, size=200, dtype=np.uint64)
+    assert np.array_equal(dr.sort(u64(x64)).numpy(), np.sort(x64))
+    a = Bool(rng.random(200) < 0.5)
+    v = dr.median(u64(x64), where=a)[0]
+    sel = np.sort(x64[a.numpy()])
+    assert v == sel[(len(sel) - 1) // 2]
+
+
+@pytest.test_arrays('jit, float32, shape=(*)')
+def test34_reductions_where(t):
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(11)
+    Bool = dr.mask_t(t)
+    Int32 = dr.int32_array_t(t)
+    T = dr.tensor_t(t)
+
+    x_np = rng.normal(size=16).astype(np.float32)
+    w_np = rng.random(16) < 0.5
+    x, w = t(x_np), Bool(w_np)
+    sel = x_np[w_np]
+
+    assert dr.allclose(dr.sum(x, where=w), sel.sum())
+    assert dr.allclose(dr.prod(x, where=w), np.prod(sel))
+    assert dr.min(x, where=w)[0] == sel.min()
+    assert dr.max(x, where=w)[0] == sel.max()
+    assert dr.allclose(dr.mean(x, where=w), sel.mean())
+    assert dr.allclose(dr.var(x, where=w), sel.var())
+    assert dr.allclose(dr.var(x, where=w, ddof=1), sel.var(ddof=1))
+    assert dr.allclose(dr.std(x, where=w), sel.std())
+    assert dr.allclose(dr.norm(x, where=w), np.linalg.norm(sel))
+    assert dr.allclose(dr.squared_norm(x, where=w), (sel ** 2).sum())
+    assert dr.allclose(dr.dot(x, x, where=w), (sel ** 2).sum())
+    assert dr.allclose(dr.abs_dot(x, -x, where=w), (sel ** 2).sum())
+    assert dr.allclose(dr.reduce(dr.ReduceOp.Add, x, where=w), sel.sum())
+
+    # Integer identities: the extremes of the type
+    i = Int32([-5, 3, 9, -1])
+    wi = Bool([False, True, False, True])
+    assert dr.min(i, where=wi)[0] == -1 and dr.max(i, where=wi)[0] == 3
+    assert dr.sum(i, where=wi)[0] == 2 and dr.prod(i, where=wi)[0] == -3
+
+    # Mask reductions
+    b = Bool([True, False, True, True])
+    wb = Bool([True, False, False, True])
+    assert dr.all(b, where=wb)[0] and dr.any(b, where=wb)[0]
+    assert not dr.none(b, where=wb)[0]
+    assert dr.count(b, where=wb)[0] == 2
+    assert dr.all(b, where=Bool([False, True, False, False]))[0] is False
+
+    # Scans and block reductions
+    v = t([1, 2, 3, 4, 5, 6])
+    wv = Bool([True, False, True, True, False, True])
+    assert dr.all(dr.cumsum(v, where=wv) == t([1, 1, 4, 8, 8, 14]))
+    assert dr.all(dr.prefix_sum(v, where=wv) == t([0, 1, 1, 4, 8, 8]))
+    assert dr.all(dr.block_sum(v, 3, where=wv) == t([4, 10]))
+    assert dr.all(dr.block_reduce(dr.ReduceOp.Max, v, 3, where=wv) == t([3, 6]))
+    assert dr.all(dr.block_prefix_sum(v, 3, where=wv) == t([0, 1, 1, 0, 4, 4]))
+
+    # Nothing selected: identity element, NaN for the mean
+    assert dr.sum(x, where=Bool(False))[0] == 0
+    assert dr.max(x, where=Bool(False))[0] == -dr.inf
+    assert dr.isnan(dr.mean(x, where=Bool(False)))[0]
+
+    # Tensors reduce along axes with a mask of the same shape
+    t_np = rng.normal(size=(4, 5)).astype(np.float32)
+    m_np = rng.random((4, 5)) < 0.5
+    m_np[2, :] = True
+    t_dr, m_dr = T(t_np), dr.mask_t(T)(m_np)
+    assert np.allclose(dr.sum(t_dr, axis=1, where=m_dr).numpy(),
+                       np.where(m_np, t_np, 0).sum(axis=1))
+    assert np.allclose(dr.mean(t_dr, axis=0, where=m_dr).numpy(),
+                       np.where(m_np, t_np, 0).sum(axis=0) / m_np.sum(axis=0))
+    assert np.allclose(dr.var(t_dr, axis=1, where=m_dr).numpy()[2], t_np[2].var())
+    assert np.allclose(dr.max(t_dr, axis=None, where=m_dr), t_np[m_np].max())
+
+
+    # Python sequences accept a matching sequence of bools
+    assert dr.sum([1, 2, 3, 4], where=[True, False, True, False]) == 4
+    assert dr.max([1, 7, 3], where=[True, False, True]) == 3
+    assert dr.mean([1.0, 2.0, 6.0], where=[True, False, True]) == 3.5
+    assert dr.var([1.0, 2.0, 5.0], where=[True, False, True]) == 4.0
+    assert dr.all([True, False], where=[True, False])
+    assert dr.count([True, True, False], where=[True, False, True]) == 1
+    with pytest.raises(RuntimeError, match='length'):
+        dr.sum([1, 2, 3], where=[True, False])
+
+
+@pytest.test_arrays('shape=(*), float32, jit, -diff')
+def test35_prefix_reduction_large(t):
+    # Prefix reductions over many thread blocks must be accurate and produce
+    # bitwise identical results across repeated evaluations
+    try:
+        import numpy as np
+    except:
+        pytest.skip(reason="NumPy is required")
+
+    np.random.seed(0)
+    n = 1 << 20
+    X = np.random.uniform(-1, 1, n).astype(np.float32)
+    Xt = t(X)
+
+    for block_size in (n, 70003, 1000):
+        for exclusive in (False, True):
+            for reverse in (False, True):
+                def scan():
+                    return dr.block_prefix_reduce(
+                        dr.ReduceOp.Add, Xt, block_size,
+                        exclusive=exclusive, reverse=reverse).numpy()
+
+                ref = np.empty(n, dtype=np.float64)
+                for lo in range(0, n, block_size):
+                    seg = X[lo:lo + block_size].astype(np.float64)
+                    if reverse:
+                        seg = seg[::-1]
+                    acc = np.cumsum(seg)
+                    if exclusive:
+                        acc = np.concatenate([[0.0], acc[:-1]])
+                    if reverse:
+                        acc = acc[::-1]
+                    ref[lo:lo + block_size] = acc
+
+                Y = scan()
+                assert np.max(np.abs(Y - ref)) < 1e-3 * max(1.0, np.max(np.abs(ref)))
+                for _ in range(3):
+                    assert np.array_equal(Y, scan())
+
+
+@pytest.test_arrays('shape=(*), jit, -bool, -float64, -int8, -int16, -uint16')
+def test36_simd_reduce(t):
+    # Compare against the plain reduction kernel applied to evaluated inputs.
+    # (The two use different summation orders, hence the tolerance.)
+    Index = dr.uint32_array_t(t)
+
+    # Check that the SIMD path actually runs (support on Metal depends on the driver)
+    always_reduces = dr.type_v(t) == dr.VarType.Float32 and \
+                     dr.backend_v(t) != dr.JitBackend.Metal
+
+    for op in (dr.ReduceOp.Add, dr.ReduceOp.Mul, dr.ReduceOp.Min, dr.ReduceOp.Max):
+        for size in (1, 5, 31, 32, 33, 100, 1027):
+            x = t(dr.arange(Index, size) % 7 + 1)
+            y = x * 2
+            dr.eval(x, y)
+
+            r, rem = dr.simd_reduce(op, x * 2)
+            assert rem is None
+            if always_reduces and size > 1:
+                assert dr.width(r) < size
+            assert dr.allclose(dr.reduce(op, r), dr.reduce(op, y))
+
+            # Evaluated inputs are returned unchanged
+            r, rem = dr.simd_reduce(op, y, 4)
+            assert dr.width(r) == size and rem == 4
+
+            for block_size in (1, 2, 3, 4, 6, 32, 64, 96):
+                if size % block_size != 0:
+                    continue
+                r, rem = dr.simd_reduce(op, x * 2, block_size)
+                assert block_size % rem == 0
+                block = block_size // rem
+                assert block & (block - 1) == 0
+                assert dr.width(r) == size // block
+                if always_reduces and block_size % 2 == 0:
+                    assert rem < block_size
+                a = dr.block_reduce(op, r, rem)
+                b = dr.block_reduce(op, y, block_size, mode='evaluated')
+                assert dr.allclose(a, b)
+
+
+@pytest.test_arrays('shape=(*), jit, float32')
+def test37_simd_reduce_symbolic(t):
+    # Within symbolic loops, the operation returns the input unchanged
+    Index = dr.uint32_array_t(t)
+    x = dr.arange(t, 100) * 2
+    i = Index(0)
+
+    def body(i):
+        r, rem = dr.simd_reduce(dr.ReduceOp.Add, x, 4)
+        assert dr.width(r) == 100 and rem == 4
+        assert dr.sum(r)[0] == 9900
+        return (i + 1,)
+
+    dr.while_loop((i,), lambda i: i < 1, body)
+
+
+@pytest.test_arrays('shape=(*), jit, float32')
+def test38_simd_reduce_mask(t):
+    for size in (1, 5, 31, 32, 33, 100, 1027):
+        x = dr.arange(t, size)
+        for k in (0, 1, size // 2, size - 1, size):
+            assert dr.all(dr.simd_reduce(dr.ReduceOp.And, x < k)[0]) == (k >= size)
+            assert dr.any(dr.simd_reduce(dr.ReduceOp.Or, x < k)[0]) == (k > 0)
+
+            r, _ = dr.simd_reduce(dr.ReduceOp.Add, x * 2, where=x < k)
+            assert dr.sum(r)[0] == sum(2 * i for i in range(min(k, size)))
+
+
+@pytest.test_arrays('shape=(3, *), jit, float32')
+def test39_simd_reduce_nested(t):
+    # Size-1 components remain unchanged. A component that cannot be reduced
+    # within SIMD groups (here: an evaluated one) disables the reduction.
+    Float = dr.value_t(t)
+    always_reduces = dr.backend_v(t) != dr.JitBackend.Metal
+
+    for op in (dr.ReduceOp.Add, dr.ReduceOp.Min, dr.ReduceOp.Max):
+        for size in (1, 5, 33, 100):
+            x = dr.arange(Float, size)
+            y = dr.arange(Float, size) + 3
+            dr.eval(x, y)
+
+            v = t(x * 2, x * 3, 1)
+            r, _ = dr.simd_reduce(op, v)
+            assert dr.width(r.x) == dr.width(r.y) and dr.width(r.z) == 1
+            if always_reduces and size > 1:
+                assert dr.width(r.x) < size
+            assert dr.allclose(dr.reduce(op, r, axis=1), dr.reduce(op, v, axis=1))
+
+            v = t(x * 2, y, 1)
+            r, _ = dr.simd_reduce(op, v)
+            assert dr.width(r.x) == dr.width(r.y) == size
+
+            # PyTrees with a block size, including non-array leaves
+            if size % 4 == 0:
+                (rx, ry, n), rem = dr.simd_reduce(op, (x * 2, x * 3, 'a'), 4)
+                assert n == 'a'
+                assert dr.width(rx) == dr.width(ry) == size * rem // 4
+                assert dr.allclose(dr.block_reduce(op, rx, rem),
+                                   dr.block_reduce(op, x * 2, 4))
+                assert dr.allclose(dr.block_reduce(op, ry, rem),
+                                   dr.block_reduce(op, x * 3, 4))
+
+                (rx, ry), rem = dr.simd_reduce(op, (x * 2, y), 4)
+                assert rem == 4 and dr.width(rx) == dr.width(ry) == size
+
+    # Non-JIT arrays cannot share the block size of the JIT arrays
+    with pytest.raises(RuntimeError):
+        dr.simd_reduce(dr.ReduceOp.Add, (x, dr.scalar.ArrayXf(1, 2)))
+
+
+@pytest.test_arrays('tensor, jit, float32')
+def test40_simd_reduce_tensor(t):
+    Float = dr.array_t(t)
+
+    for cols in (1, 7, 12, 100, 128):
+        x = t(dr.arange(Float, 16 * cols), shape=(16, cols))
+        y = dr.square(x)
+        r, rem = dr.simd_reduce(dr.ReduceOp.Add, dr.square(x))
+        dr.eval(y)
+
+        assert r.shape == (16, rem)
+        block = cols // rem
+        assert block & (block - 1) == 0
+        assert dr.allclose(dr.sum(r, axis=1), dr.sum(y, axis=1))
+        assert dr.allclose(dr.sum(r), dr.sum(y))
+
+    with pytest.raises(RuntimeError, match="must divide"):
+        dr.simd_reduce(dr.ReduceOp.Add, t(dr.arange(Float, 12), shape=(2, 6)), 4)
+
+    with pytest.raises(RuntimeError) as e:
+        dr.simd_reduce(dr.ReduceOp.Add, [t(dr.arange(Float, 12), shape=(2, 6))])
+    assert "top-level" in str(e.value.__cause__)
+
+
+@pytest.test_arrays('shape=(3, *), jit, is_diff, float32')
+def test41_simd_reduce_ad(t):
+    # Compare derivatives against dr.block_reduce()
+    Float = dr.value_t(t)
+    for op in (dr.ReduceOp.Add, dr.ReduceOp.Mul, dr.ReduceOp.Max):
+        grads = []
+        for simd in (True, False):
+            x = dr.arange(Float, 128) % 5 + 1
+            dr.enable_grad(x)
+            v = t(x * 2, x * 3, dr.detach(x) * 4)
+
+            if simd:
+                r, rem = dr.simd_reduce(op, v, 32)
+                assert dr.width(r.x) == dr.width(r.y) == dr.width(r.z)
+                r = dr.block_reduce(op, r, rem)
+            else:
+                r = dr.block_reduce(op, v, 32)
+
+            dr.backward(dr.sum(r.x + r.y + r.z, axis=None))
+            grads.append(dr.grad(x))
+
+        assert dr.allclose(grads[0], grads[1])
+
+
+@pytest.test_arrays('shape=(*), jit, float32')
+def test42_simd_mode(t):
+    # mode="simd" must match the default strategy for all axis combinations
+    m = sys.modules[t.__module__]
+    x = dr.arange(t, 96) % 7 + 1
+
+    for f in (dr.sum, dr.prod, dr.min, dr.max, dr.mean):
+        assert dr.allclose(f(x * 2, mode="simd"), f(x * 2))
+
+        v = m.Array3f(x, x * 2, 1)
+        for axis in (0, 1, None):
+            assert dr.allclose(f(v * 2, axis=axis, mode="simd"),
+                               f(v * 2, axis=axis))
+
+        tx = m.TensorXf(x, shape=(4, 24))
+        for axis in (0, 1, -1, (0, 1), None):
+            assert dr.allclose(f(tx * 2, axis=axis, mode="simd"),
+                               f(tx * 2, axis=axis))
+
+    for op in (dr.ReduceOp.Add, dr.ReduceOp.Max):
+        for block_size in (2, 12, 48):
+            assert dr.allclose(dr.block_reduce(op, x * 2, block_size, mode="simd"),
+                               dr.block_reduce(op, x * 2, block_size))
+    assert dr.allclose(dr.block_sum(x * 2, 12, mode="simd"), dr.block_sum(x * 2, 12))

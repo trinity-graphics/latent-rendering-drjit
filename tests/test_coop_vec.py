@@ -41,9 +41,14 @@ def test02_add_sub(t, size):
     dr.schedule(r0, r1)
     assert dr.all((r0 == 18) & (r1 == 19))
 
+    # Reflected subtraction
+    r0, r1 = list(30 - x)[0:2]
+    dr.schedule(r0, r1)
+    assert dr.all((r0 == 25) & (r1 == 24))
+
 @pytest.mark.parametrize('size', [0, 20, 100])
 @pytest.test_arrays('jit,float16,shape=(*),-diff', 'jit,float32,shape=(*),-diff')
-def test03_add_min_max_fma(t, size):
+def test03_min_max_fma_dot_abs(t, size):
     skip_if_coopvec_not_supported(t)
 
     # Test min/max/FMA operations
@@ -70,6 +75,17 @@ def test03_add_min_max_fma(t, size):
     assert r0 == 10 and r1 == 21
     r0, r1 = dr.fma(a, zeros, c)         # c
     assert r0 == 11 and r1 == 13
+
+    # Dot product
+    p = nn.CoopVec(t(1), t(2), t(3))
+    q = nn.CoopVec(t(4), t(5), t(6))
+    assert dr.allclose(dr.dot(p, q), 32)
+    assert dr.allclose(dr.dot(q, p), 32)
+    assert dr.allclose(dr.dot(p, p), 14)
+
+    # Absolute value
+    r0, r1, r2 = dr.abs(nn.CoopVec(t(-1), t(2), t(-3)))
+    assert r0 == 1 and r1 == 2 and r2 == 3
 
 @pytest.mark.parametrize('sub_slice', [False, True])
 @pytest.test_arrays('jit,float16,shape=(*),-diff')
@@ -119,6 +135,9 @@ def test04_pack_unpack(t, sub_slice):
         assert dr.all(m.TensorXf16(X2a) == X2[:, 0:32], axis=None)
 
 
+# NumPy's matmul reports spurious FP exceptions when built against Apple
+# Accelerate, whose GEMM kernels set the FPU status flags on SIMD padding lanes.
+@pytest.mark.filterwarnings('ignore:.*encountered in matmul:RuntimeWarning')
 @pytest.mark.parametrize('shape', [(2, 8), (5, 2), (16, 16)])
 @pytest.mark.parametrize('transpose', [False, True])
 @pytest.mark.parametrize('bias', [False, True])
@@ -176,7 +195,14 @@ def test05_matvec(t, shape, transpose, bias, pack):
     if bias:
         ref += b_n[:, None]
 
-    assert dr.allclose(r_n, ref)
+    # Both operands are NumPy arrays, so dr.allclose() cannot infer a suitable
+    # tolerance and defaults to double precision thresholds
+    if dr.type_v(t) == dr.VarType.Float16:
+        rtol, atol = 1e-2, 1e-2
+    else:
+        rtol, atol = 1e-3, 1e-5
+
+    assert dr.allclose(r_n, ref, rtol=rtol, atol=atol)
 
 
 @pytest.test_arrays('jit,shape=(*),float16,-diff', 'jit,shape=(*),float32,-diff')

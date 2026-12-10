@@ -80,6 +80,7 @@ Reductions
 .. autofunction:: mean
 .. autofunction:: var
 .. autofunction:: std
+.. autofunction:: median
 .. autofunction:: argmin
 .. autofunction:: argmax
 .. autofunction:: sort
@@ -109,6 +110,7 @@ Block reductions
 .. autofunction:: block_sum
 .. autofunction:: block_prefix_reduce
 .. autofunction:: block_prefix_sum
+.. autofunction:: simd_reduce
 
 Rearranging array contents
 --------------------------
@@ -143,6 +145,23 @@ Other operations on tensors
 .. autofunction:: convolve
 .. autofunction:: matmul
 
+Numerical quadrature
+--------------------
+
+.. py:module:: drjit.quad
+
+The :py:mod:`drjit.quad` module computes nodes and weights of standard
+quadrature rules on the interval :math:`[-1, 1]`. All functions take the
+desired output array type as their first argument.
+
+.. autofunction:: gauss_legendre
+.. autofunction:: gauss_lobatto
+.. autofunction:: composite_simpson
+.. autofunction:: composite_simpson_38
+.. autofunction:: chebyshev
+
+.. py:currentmodule:: drjit
+
 Random number generation
 ------------------------
 
@@ -159,7 +178,7 @@ Random number generation
    .. automethod:: permutation
    .. automethod:: clone
 
-.. py:module:: drjit
+.. py:currentmodule:: drjit
 
 Mask operations
 ---------------
@@ -187,6 +206,10 @@ Miscellaneous operations
 .. autofunction:: srgb_to_linear
 .. autofunction:: linear_srgb_to_oklab
 .. autofunction:: oklab_to_linear_srgb
+.. autofunction:: rgb_to_hsv
+.. autofunction:: hsv_to_rgb
+.. autofunction:: rgb_to_hsl
+.. autofunction:: hsl_to_rgb
 .. autofunction:: reorder_threads
 
 Just-in-time compilation
@@ -213,6 +236,7 @@ Function freezing
 -----------------
 
 .. autofunction:: freeze
+.. autoclass:: FrozenFunction
 
 Type traits
 -----------
@@ -312,6 +336,8 @@ Standard mathematical functions
 .. autofunction:: abs
 .. autofunction:: minimum
 .. autofunction:: maximum
+.. autofunction:: fmin
+.. autofunction:: fmax
 .. autofunction:: sqrt
 .. autofunction:: cbrt
 .. autofunction:: rcp
@@ -336,6 +362,7 @@ Operations for vectors and matrices
 .. autofunction:: diag
 .. autofunction:: trace
 .. autofunction:: matmul
+   :no-index:
 .. autofunction:: hypot
 .. autofunction:: normalize
 .. autofunction:: lerp
@@ -349,6 +376,7 @@ Operations for vectors and matrices
 .. autofunction:: quat_to_euler
 .. autofunction:: euler_to_quat
 .. autofunction:: transform_decompose
+.. autofunction:: transform_decompose_qr
 .. autofunction:: transform_compose
 .. autofunction:: unit_angle
 .. autofunction:: quat_apply
@@ -396,8 +424,10 @@ ________________________________________
 
 .. autofunction:: log2
 .. autofunction:: log
+.. autofunction:: log1p
 .. autofunction:: exp2
 .. autofunction:: exp
+.. autofunction:: expm1
 .. autofunction:: power
 
 Other
@@ -657,6 +687,28 @@ Debugging
 Profiling
 ---------
 
+.. autoclass:: kernel_history
+.. autoclass:: KernelHistoryEntry
+
+    .. autoproperty:: backend
+    .. autoproperty:: type
+    .. autoproperty:: recording_mode
+    .. autoproperty:: size
+    .. autoproperty:: input_count
+    .. autoproperty:: output_count
+    .. autoproperty:: hash
+    .. autoproperty:: operation_count
+    .. autoproperty:: codegen_time
+    .. autoproperty:: backend_time
+    .. autoproperty:: uses_optix
+    .. autoproperty:: cache_hit
+    .. autoproperty:: cache_disk
+    .. autoproperty:: execution_time
+    .. autoproperty:: source
+
+.. autoenum:: KernelType
+.. autoenum:: KernelRecordingMode
+.. autofunction:: kernel_history_clear
 .. autoclass:: profile_enable
 .. autofunction:: profile_mark
 .. autoclass:: profile_range
@@ -670,6 +722,9 @@ enumerations provided here
 
 .. autoenum:: WrapMode
 .. autoenum:: FilterMode
+.. autoenum:: MipFilter
+.. autoenum:: MipBasis
+.. autoenum:: BlockFormat
 
 Low-level bits
 --------------
@@ -683,8 +738,6 @@ Low-level bits
 .. autofunction:: flush_malloc_cache
 .. autofunction:: expand_threshold
 .. autofunction:: set_expand_threshold
-.. autofunction:: kernel_history
-.. autofunction:: kernel_history_clear
 
 .. py:currentmodule:: drjit.detail
 .. autofunction:: set_leak_warnings
@@ -696,9 +749,19 @@ Low-level bits
 Typing
 ------
 
-.. autoattribute:: T
-.. autoattribute:: Ts
-.. autoattribute:: AnyArray
+.. py:data:: T
+
+   Generic type variable used in the signatures of many Dr.Jit functions.
+
+.. py:data:: Ts
+
+   Type variable tuple (:pep:`646`) used by functions that accept an
+   arbitrary number of typed arguments, such as :py:func:`while_loop`.
+
+.. py:data:: AnyArray
+
+   Alias of :py:class:`ArrayBase` with all of its type parameters set to
+   ``typing.Any``. It matches any Dr.Jit array type.
 
 Local memory
 ------------

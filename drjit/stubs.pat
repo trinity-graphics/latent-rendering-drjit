@@ -71,33 +71,43 @@ drjit.(imag|real)$:
 drjit.(sum|prod|min|max|mean|norm|squared_norm)$:
     @overload
     def \1(value: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], axis: Axis = 0,
-           mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False) -> RedT:
+           mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False,
+           where: bool | AnyArray = True) -> RedT:
         \doc
     @overload
-    def \1(value: Iterable[T], axis: Axis = 0, mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False) -> T: ...
+    def \1(value: Iterable[T], axis: Axis = 0, mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False, where: bool | AnyArray | Sequence[bool] = True) -> T: ...
     @overload
-    def \1(value: int, axis: Axis = 0, mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False) -> int: ...
+    def \1(value: int, axis: Axis = 0, mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False, where: bool = True) -> int: ...
     @overload
-    def \1(value: float, axis: Axis = 0, mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False) -> float: ...
+    def \1(value: float, axis: Axis = 0, mode: Literal['symbolic', 'evaluated', None] = None, keepdims: bool = False, where: bool = True) -> float: ...
 
 drjit.(all|any|none)$:
     @overload
     def \1(value: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], axis: Axis = 0,
-           keepdims: bool = False) -> RedT:
+           keepdims: bool = False, where: bool | AnyArray = True) -> RedT:
         \doc
     @overload
-    def \1(value: Iterable[T], axis: Axis = 0, keepdims: bool = False) -> T: ...
+    def \1(value: Iterable[T], axis: Axis = 0, keepdims: bool = False, where: bool | AnyArray | Sequence[bool] = True) -> T: ...
     @overload
-    def \1(value: bool, axis: Axis = 0, keepdims: bool = False) -> bool: ...
+    def \1(value: bool, axis: Axis = 0, keepdims: bool = False, where: bool = True) -> bool: ...
 
-drjit.(dot|abs_dot|unit_angle)$:
+drjit.(dot|abs_dot)$:
     @overload
-    def \1(arg0: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], arg1: SelfCpT, /) -> RedT:
+    def \1(arg0: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], arg1: SelfCpT, /, where: bool | AnyArray = True) -> RedT:
         \doc
     @overload
-    def \1(arg0: SelfCpT, arg1: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], /) -> RedT: ...
+    def \1(arg0: SelfCpT, arg1: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], /, where: bool | AnyArray = True) -> RedT: ...
     @overload
-    def \1(arg0: Sequence[T], arg1: Sequence[T], /) -> T: ...
+    def \1(arg0: Sequence[T], arg1: Sequence[T], /, where: bool | AnyArray | Sequence[bool] = True) -> T: ...
+
+drjit.unit_angle$:
+    @overload
+    def unit_angle(arg0: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], arg1: SelfCpT, /) -> RedT:
+        \doc
+    @overload
+    def unit_angle(arg0: SelfCpT, arg1: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], /) -> RedT: ...
+    @overload
+    def unit_angle(arg0: Sequence[T], arg1: Sequence[T], /) -> T: ...
 
 drjit.select$:
     @overload
@@ -122,7 +132,7 @@ drjit.(step)$:
     @overload
     def \1(arg0: SelfCpT, arg1: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], /) -> SelfT: ...
 
-drjit.(minimum|maximum)$:
+drjit.(minimum|maximum|fmin|fmax)$:
     @overload
     def \1(arg0: ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT], arg1: SelfCpT, /) -> SelfT:
         \doc
@@ -132,18 +142,28 @@ drjit.(minimum|maximum)$:
     def \1(arg0: CoopVec[ArrayT], arg1: object) -> CoopVec[ArrayT]: ...
     @overload
     def \1(arg0: object, arg1: CoopVec[ArrayT]) -> CoopVec[ArrayT]: ...
+    @overload
     def \1(arg0: T, arg1: T, /) -> T: ...
 
 drjit.(empty|zeros|ones)$:
     def \1(dtype: type[T], shape: int | Sequence[int] = 1) -> T:
         \doc
 
-drjit.(full|opaque)$:
+drjit.full$:
     @overload
-    def \1(dtype: type[ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT]], value: ValCpT | tuple | list, shape: int | Sequence[int] = 1) -> SelfT:
+    def full(dtype: type[ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT]], value: ValCpT | tuple[Any, ...] | list[Any], shape: int | Sequence[int] = 1) -> SelfT:
         \doc
     @overload
-    def \1(dtype: type[T], value: T, shape: int | Sequence[int]) -> T: ...
+    def full(dtype: type[T], value: T, shape: int | Sequence[int]) -> T: ...
+
+drjit.opaque$:
+    @overload
+    def opaque(arg: T) -> T:
+        \doc
+    @overload
+    def opaque(dtype: type[ArrayBase[SelfT, SelfCpT, ValT, ValCpT, RedT, PlainT, MaskT]], value: ValCpT | tuple[Any, ...] | list[Any], shape: int | Sequence[int] = 1) -> SelfT: ...
+    @overload
+    def opaque(dtype: type[T], value: T, shape: int | Sequence[int]) -> T: ...
 
 drjit.lerp$:
     @overload
@@ -653,7 +673,7 @@ drjit.(cuda|llvm|metal|auto).*__getitem__:
     pass
 
 PCG32.__isub__:
-    def __isub__(self, arg: Int64, /) -> PCG32: # type: ignore
+    def __isub__(self, arg: drjit.AnyArray | int, /) -> PCG32: # type: ignore
         \doc
 
 drjit.scalar.__prefix__:
@@ -684,6 +704,9 @@ drjit.coop.__prefix__:
 drjit.hashgrid.__prefix__:
     \from typing import Type, Iterable
     \from drjit import ArrayBase
+
+drjit.quad.__prefix__:
+    \from drjit import T
 
 drjit.nn.__prefix__:
     \from typing import Iterator, TypeVar

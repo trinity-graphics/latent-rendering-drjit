@@ -18,6 +18,7 @@
 #include "apply.h"
 #include "detail.h"
 #include "coop_vec.h"
+#include "traits.h"
 #include <nanobind/stl/optional.h>
 
 using ReduceInit = nb::object();
@@ -61,14 +62,14 @@ static Reduction reductions[] = {
         "min",
         [](nb::handle tp) { return tp.is(&PyLong_Type) || tp.is(&PyFloat_Type); },
         []() -> nb::object { return nb::float_(INFINITY); },
-        [](nb::handle h1, nb::handle h2) { return array_module.attr("minimum")(h1, h2); }
+        [](nb::handle h1, nb::handle h2) { return array_module.attr("fmin")(h1, h2); }
     },
     {
         ArrayOp::Max,
         "max",
         [](nb::handle tp) { return tp.is(&PyLong_Type) || tp.is(&PyFloat_Type); },
         []() -> nb::object { return nb::float_(-INFINITY); },
-        [](nb::handle h1, nb::handle h2) { return array_module.attr("maximum")(h1, h2); }
+        [](nb::handle h1, nb::handle h2) { return array_module.attr("fmax")(h1, h2); }
     },
     {
         ArrayOp::And,
@@ -103,9 +104,7 @@ static Reduction reductions[] = {
         "count",
         [](nb::handle tp) { return tp.is(&PyBool_Type); },
         []() -> nb::object { return nb::int_(0); },
-        [](nb::handle h1, nb::handle h2) {
-            return h1 + array_module.attr("select")(h2, nb::int_(1), nb::int_(0));
-        }
+        [](nb::handle h1, nb::handle h2) { return h1 + h2; }
     }
 };
 
@@ -127,13 +126,77 @@ static_assert(
 static_assert(sizeof(reductions) == sizeof(Reduction) * (size_t) ReduceOpExt::OpCount);
 
 // Forward declaration
-nb::object reduce(uint32_t op, nb::handle h, nb::handle axis, nb::handle mode, bool keepdims);
+nb::object reduce(uint32_t op, nb::handle h, nb::handle axis, nb::handle mode,
+                  bool keepdims, nb::handle where);
+
+static nb::tuple simd_reduce(ReduceOp op, nb::handle h,
+                             std::optional<uint32_t> block_size,
+                             nb::handle where);
+
+static bool is_simd_mode(nb::handle mode) {
+    return nb::isinstance<nb::str>(mode) &&
+           strcmp(nb::borrow<nb::str>(mode).c_str(), "simd") == 0;
+}
+
+/// Turn a mask into an unsigned integer array of zeros and ones
+static nb::object count_promote(nb::handle h) {
+    nb::object tp = reinterpret_array_t(h, VarType::UInt32);
+    return array_module.attr("select")(h, tp(1), tp(0));
+}
+
+/// Python scalar identity element of 'op' for the leaf type of 'h'
+static nb::object identity_scalar(uint32_t op, nb::handle h) {
+    if (op == (uint32_t) ReduceOpExt::All)
+        return nb::borrow(Py_True);
+    if (op == (uint32_t) ReduceOpExt::Any || op == (uint32_t) ReduceOpExt::Count)
+        return nb::borrow(Py_False);
+
+    nb::handle tp = h.type();
+    if (!is_drjit_type(tp))
+        return reductions[op].init();
+
+    return reduce_identity_scalar((VarType) supp(tp).type, (ReduceOp) op);
+}
+
+/// Replace the entries of 'h' that 'where' masks out by the identity element
+/// of 'op', which excludes them from the reduction
+static nb::object apply_where(uint32_t op, nb::handle h, nb::handle where) {
+    if (where.is(Py_True))
+        return nb::borrow(h);
+
+    nb::object select = array_module.attr("select"),
+               identity = identity_scalar(op, h);
+
+    if (is_drjit_type(h.type()) || !nb::isinstance<nb::sequence>(h))
+        return select(where, h, identity);
+
+    // Python sequence: mask each entry, broadcasting a non-sequence 'where'
+    nb::object hs = nb::borrow(h);
+    size_t n = nb::len(hs);
+    bool per_entry = nb::isinstance<nb::sequence>(where) &&
+                     !is_drjit_type(where.type());
+    if (per_entry && nb::len(where) != n)
+        nb::raise("the 'where' sequence must have the same length as 'value'.");
+
+    nb::object ws = nb::borrow(where);
+    nb::list result;
+    for (size_t i = 0; i < n; ++i)
+        result.append(select(per_entry ? ws[i] : ws, hs[i], identity));
+    return std::move(result);
+}
+
+/// Handle a reduction that does not actually reduce anything
+static nb::object reduce_noop(uint32_t op, nb::handle h) {
+    if (op == (uint32_t) ReduceOpExt::Count)
+        return count_promote(h);
+    return nb::borrow(h);
+}
 
 nb::object reduce_seq(uint32_t op, nb::handle h, nb::handle axis, nb::handle mode) {
     Reduction red = reductions[(size_t) op];
 
     if (red.skip(h.type()))
-        return nb::borrow(h);
+        return reduce_noop(op, h);
 
     nb::object it;
     try {
@@ -152,7 +215,9 @@ nb::object reduce_seq(uint32_t op, nb::handle h, nb::handle axis, nb::handle mod
     for (nb::handle h2 : it) {
         nb::object o = nb::borrow(h2);
         if (axis.is_none())
-            o = reduce(op, o, axis, mode, false);
+            o = reduce(op, o, axis, mode, false, Py_True); // yields a count already
+        else if (op == (uint32_t) ReduceOpExt::Count)
+            o = count_promote(o);
 
         if (i++ == 0)
             result = std::move(o);
@@ -175,7 +240,7 @@ nb::object prefix_reduce_seq(ReduceOp op, nb::handle h, int axis, bool exclusive
         nb::raise("for reductions over (non-Dr.Jit) iterable types, 'axis' must equal 0.");
 
     nb::object value = red.init();
-    nb::list result;
+    nb::list_builder builder(size);
 
     for (size_t i = 0; i < size; ++i) {
         nb::object o = nb::borrow(h[reverse ? size - 1 - i : i]);
@@ -186,11 +251,10 @@ nb::object prefix_reduce_seq(ReduceOp op, nb::handle h, int axis, bool exclusive
         else
             value = red.combine(value, o);
 
-        if (!result.is_valid())
-            nb::raise_python_error();
-
-        result.append(exclusive ? value_prev : value);
+        builder.put(exclusive ? value_prev : value);
     }
+
+    nb::list result = builder.commit();
 
     if (is_drjit_array(h))
         return h.type()(result);
@@ -198,7 +262,14 @@ nb::object prefix_reduce_seq(ReduceOp op, nb::handle h, int axis, bool exclusive
     return std::move(result);
 }
 
-nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, bool keepdims) {
+nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode,
+                  bool keepdims, nb::handle where) {
+    if (op >= (size_t) ReduceOpExt::OpCount || !reductions[op].skip)
+        nb::raise("drjit.reduce(): unsupported reduction type.");
+
+    nb::object h_masked = apply_where(op, h, where);
+    h = h_masked;
+
     nb::handle tp = h.type();
     if (axis_.type().is(&PyEllipsis_Type)) {
         if (!is_drjit_type(tp) || !supp(tp).is_tensor)
@@ -206,9 +277,6 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
         else
             axis_ = nb::none();
     }
-
-    if (op >= (size_t) ReduceOpExt::OpCount || !reductions[op].skip)
-        nb::raise("drjit.reduce(): unsupported reduction type.");
 
     const Reduction &red = reductions[op];
 
@@ -228,7 +296,7 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
             // Accept 0-dim tensors and axis==0 (the default); return the
             // tensor without changes instead of failing with an error message.
             if (nb::try_cast(axis_, value) && value == 0)
-                return nb::borrow(h);
+                return reduce_noop(op, h);
         }
 
         // Number of axes along which to reduce (-1: all of them)
@@ -262,8 +330,9 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
             // bounds-check, then deduplicate and sort. Sorting is
             // required by the recursive reduction below, which assumes
             // ascending order; dedup avoids reducing a remapped axis.
-            nb::list new_axis;
-            for (nb::handle h2 : nb::borrow<nb::tuple>(axis)) {
+            nb::tuple axis_t = nb::borrow<nb::tuple>(axis);
+            nb::list_builder new_axis(nb::len(axis_t));
+            for (nb::handle h2 : axis_t) {
                 int value;
                 if (!nb::try_cast(h2, value))
                     nb::raise("%s", axis_type_msg);
@@ -272,16 +341,16 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
                 if (value < 0 || value >= ndim)
                     nb::raise("out-of-bounds axis (got %i, ndim=%i)",
                               value, ndim);
-                new_axis.append(value);
+                new_axis.put(value);
             }
-            nb::list l = nb::list(nb::set(new_axis));
+            nb::list l = nb::list(nb::set(new_axis.commit()));
             l.sort();
             axis = nb::tuple(l);
             axis_len = (int) nb::len(axis);
 
             if (axis_len == 0) {
                 // Nothing to do
-                return nb::borrow(h);
+                return reduce_noop(op, h);
             } else if (axis_len == ndim) {
                 // Special case: reducing over all dims
                 axis = nb::none();
@@ -294,11 +363,31 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
             nb::raise("%s", axis_type_msg);
         }
 
+        // Pre-reduce within SIMD groups when the reduction includes the
+        // trailing (dynamic) axis. Nested arrays must reduce only this axis,
+        // since a reduction over components would broadcast size-1 entries.
+        if (is_simd_mode(mode)) {
+            mode = Py_None;
+            bool trailing;
+            if (s.is_tensor)
+                trailing = axis_len == -1 ||
+                           nb::cast<int>(axis[axis_len - 1]) == ndim - 1;
+            else
+                trailing = s.shape[s.ndim - 1] == DRJIT_DYNAMIC &&
+                           (s.ndim == 1 || (axis_len == 1 && red_axis == ndim - 1));
+
+            if (trailing && op < (uint32_t) ReduceOp::Count &&
+                (JitBackend) s.backend != JitBackend::None) {
+                h_masked = simd_reduce((ReduceOp) op, h, std::nullopt, Py_True)[0];
+                h = h_masked;
+            }
+        }
+
         if (s.is_tensor) {
             if (axis_len == -1) {
                 // Directly process the underlying 1D array
                 nb::object value = nb::steal(s.tensor_array(h.ptr()));
-                value = reduce(op, value, axis, mode, false);
+                value = reduce(op, value, axis, mode, false, Py_True);
                 if (op == (uint32_t) ReduceOpExt::Count) {
                     ArrayMeta m = s;
                     m.type = (uint16_t) VarType::UInt32;
@@ -310,6 +399,10 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
 
                 return tp(value, nb::tuple());
             } else {
+                if (op == (uint32_t) ReduceOpExt::Count)
+                    return reduce((uint32_t) ReduceOp::Add, count_promote(h),
+                                  axis, mode, keepdims, Py_True);
+
                 if (op >= (uint32_t) ReduceOp::Count) {
                     if (axis_len == 1 && red_axis == 0)
                         return reduce_seq(op, h, nb::int_(0), mode);
@@ -333,7 +426,7 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
                     symbolic = 0;
             }
             if (symbolic == -1)
-                nb::raise("'mode' must be \'symbolic\", \"evaluated\", or None.");
+                nb::raise("'mode' must be \"symbolic\", \"evaluated\", \"simd\", or None.");
         }
 
         // 'keepdims=True' on a non-tensor is only supported when the
@@ -426,6 +519,9 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
             // Reduce along an intermediate axis
 
             ArrayMeta m = s;
+            if (op == (uint32_t) ReduceOpExt::Count)
+                m.type = (uint16_t) VarType::UInt32;
+
             dr::vector<size_t> shape;
             shape_impl(h, shape);
 
@@ -449,7 +545,7 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
 
             size_t i = 0;
             for (nb::handle h2 : h)
-                result[i++] = reduce(op, h2, nb::int_(red_axis - 1), mode, false);
+                result[i++] = reduce(op, h2, nb::int_(red_axis - 1), mode, false, Py_True);
         }
 
         if (ndim == 1 || axis_len == 1)
@@ -460,13 +556,18 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
             // ones since their positions in ``result`` have shifted by
             // one. Axes are sorted ascending, so all entries beyond
             // index 0 are strictly greater than the reduced axis.
-            nb::list shifted;
-            for (size_t i = 1; i < nb::len(axis); ++i)
-                shifted.append(nb::int_(nb::cast<int>(axis[i]) - 1));
-            axis = nb::tuple(shifted);
+            size_t axis_size = nb::len(axis);
+            nb::tuple_builder shifted(axis_size - 1);
+            for (size_t i = 1; i < axis_size; ++i)
+                shifted.put(nb::cast<int>(axis[i]) - 1);
+            axis = shifted.commit();
         }
 
-        return reduce(op, result, axis, mode, false);
+        // The remaining axes reduce partial counts, which requires a sum
+        if (op == (uint32_t) ReduceOpExt::Count)
+            op = (uint32_t) ReduceOp::Add;
+
+        return reduce(op, result, axis, mode, false, Py_True);
     } catch (nb::python_error &e) {
         nb::str tp_name = nb::type_name(tp);
         e.restore();
@@ -482,41 +583,41 @@ nb::object reduce(uint32_t op, nb::handle h, nb::handle axis_, nb::handle mode, 
     return nb::object();
 }
 
-nb::object sum(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims) {
-    return reduce((uint32_t) ReduceOp::Add, value, axis, mode, keepdims);
+nb::object sum(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOp::Add, value, axis, mode, keepdims, where);
 }
 
-nb::object prod(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims) {
-    return reduce((uint32_t) ReduceOp::Mul, value, axis, mode, keepdims);
+nb::object prod(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOp::Mul, value, axis, mode, keepdims, where);
 }
 
-nb::object min(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims) {
-    return reduce((uint32_t) ReduceOp::Min, value, axis, mode, keepdims);
+nb::object min(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOp::Min, value, axis, mode, keepdims, where);
 }
 
-nb::object max(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims) {
-    return reduce((uint32_t) ReduceOp::Max, value, axis, mode, keepdims);
+nb::object max(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOp::Max, value, axis, mode, keepdims, where);
 }
 
-nb::object all(nb::handle value, nb::handle axis, bool keepdims) {
-    return reduce((uint32_t) ReduceOpExt::All, value, axis, nb::none(), keepdims);
+nb::object all(nb::handle value, nb::handle axis, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOpExt::All, value, axis, nb::none(), keepdims, where);
 }
 
-nb::object any(nb::handle value, nb::handle axis, bool keepdims) {
-    return reduce((uint32_t) ReduceOpExt::Any, value, axis, nb::none(), keepdims);
+nb::object any(nb::handle value, nb::handle axis, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOpExt::Any, value, axis, nb::none(), keepdims, where);
 }
 
-nb::object count(nb::handle value, nb::handle axis, bool keepdims) {
-    return reduce((uint32_t) ReduceOpExt::Count, value, axis, nb::none(), keepdims);
+nb::object count(nb::handle value, nb::handle axis, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) ReduceOpExt::Count, value, axis, nb::none(), keepdims, where);
 }
 
 nb::object reduce_py(ReduceOp op, nb::handle value, nb::handle axis,
-                     nb::handle mode, bool keepdims) {
-    return reduce((uint32_t) op, value, axis, mode, keepdims);
+                     nb::handle mode, bool keepdims, nb::handle where) {
+    return reduce((uint32_t) op, value, axis, mode, keepdims, where);
 }
 
-nb::object none(nb::handle h, nb::handle axis, bool keepdims) {
-    nb::object result = any(h, axis, keepdims);
+nb::object none(nb::handle h, nb::handle axis, bool keepdims, nb::handle where) {
+    nb::object result = any(h, axis, keepdims, where);
 
     if (!result.ptr()) {
         nb::chain_error(PyExc_RuntimeError,
@@ -530,13 +631,26 @@ nb::object none(nb::handle h, nb::handle axis, bool keepdims) {
         return ~result;
 }
 
-nb::object mean(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims) {
-    nb::object out = sum(value, axis, mode, keepdims);
+nb::object mean(nb::handle value, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) {
+    nb::object out = sum(value, axis, mode, keepdims, where);
 
     if (!out.ptr()) {
         nb::chain_error(PyExc_RuntimeError,
             "dr.mean(): encountered an exception (see above).");
         return out;
+    }
+
+    if (!where.is(Py_True)) {
+        // Divide by the number of entries that 'where' lets through
+        nb::object ones;
+        if (is_drjit_type(value.type())) {
+            ones = array_module.attr("ones_like")(value);
+        } else {
+            nb::list one;
+            one.append(nb::int_(1));
+            ones = nb::steal(PySequence_Repeat(one.ptr(), (Py_ssize_t) nb::len(value)));
+        }
+        return out / sum(ones, axis, mode, keepdims, where);
     }
 
     if (jit_flag(JitFlag::FreezingScope) && width(out) == 1 &&
@@ -556,8 +670,11 @@ nb::object mean(nb::handle value, nb::handle axis, nb::handle mode, bool keepdim
          / prod(shape(value), nb::none(), nb::none(), false);
 }
 
-nb::object dot(nb::handle h0, nb::handle h1) {
+nb::object dot(nb::handle h0, nb::handle h1, nb::handle where) {
     try {
+        nb::object h0_masked = apply_where((uint32_t) ReduceOp::Add, h0, where);
+        h0 = h0_masked;
+
         size_t l0 = nb::len(h0),
                l1 = nb::len(h1),
                lr = std::max(l0, l1);
@@ -587,7 +704,7 @@ nb::object dot(nb::handle h0, nb::handle h1) {
         if (use_fma) {
             if (tp0.is(coop_vector_type) || tp1.is(coop_vector_type)) {
                 nb::list o0 = nb::list(h0), o1 = nb::list(h1);
-                return dot(o1, o1);
+                return dot(o0, o1, Py_True);
             }
             nb::object result = h0[0] * h1[0],
                        fma = array_module.attr("fma");
@@ -647,13 +764,16 @@ nb::object compress(nb::handle_t<dr::ArrayBase> h) {
 }
 
 
-static nb::object prefix_reduce(ReduceOp op, nb::handle h, nb::handle axis, bool exclusive, bool reverse) {
+static nb::object prefix_reduce(ReduceOp op, nb::handle h, nb::handle axis,
+                                bool exclusive, bool reverse, nb::handle where) {
+    nb::object h_masked = apply_where((uint32_t) op, h, where);
+    h = h_masked;
 
     if (nb::isinstance<nb::tuple>(axis)) {
         nb::object o = nb::borrow(h);
         nb::tuple t = nb::cast<nb::tuple>(axis);
         for (size_t i = 0, s = t.size(); i < s; ++i)
-            o = prefix_reduce(op, h, t[s - 1 - i], exclusive, reverse);
+            o = prefix_reduce(op, o, t[s - 1 - i], exclusive, reverse, Py_True);
         return o;
     }
     int axis_i;
@@ -677,7 +797,11 @@ static nb::object prefix_reduce(ReduceOp op, nb::handle h, nb::handle axis, bool
 
 static nb::object block_reduce(ReduceOp op,
                                nb::handle h, uint32_t block_size,
-                               std::optional<dr::string> mode) {
+                               std::optional<dr::string> mode,
+                               nb::handle where) {
+    nb::object h_masked = apply_where((uint32_t) op, h, where);
+    h = h_masked;
+
     struct BlockReduceOp : TransformCallback {
         ReduceOp op;
         uint32_t block_size;
@@ -701,12 +825,19 @@ static nb::object block_reduce(ReduceOp op,
 
     int symbolic = -1;
     if (mode.has_value()) {
-        if (mode.value() == "symbolic")
+        if (mode.value() == "symbolic") {
             symbolic = 1;
-        else if (mode.value() == "evaluated")
+        } else if (mode.value() == "evaluated") {
             symbolic = 0;
-        else
-            nb::raise("drjit.block_reduce(): 'mode' parameter must either equal 'symbolic' or 'evaluated'!");
+        } else if (mode.value() == "simd") {
+            nb::tuple t = simd_reduce(op, h, block_size, Py_True);
+            h_masked = t[0];
+            h = h_masked;
+            block_size = nb::cast<uint32_t>(t[1]);
+        } else {
+            nb::raise("drjit.block_reduce(): 'mode' parameter must equal "
+                      "'symbolic', 'evaluated', or 'simd'!");
+        }
     }
 
     BlockReduceOp r(op, block_size, symbolic);
@@ -715,7 +846,10 @@ static nb::object block_reduce(ReduceOp op,
 
 static nb::object block_prefix_reduce(ReduceOp op, nb::handle h,
                                       uint32_t block_size, bool exclusive,
-                                      bool reverse) {
+                                      bool reverse, nb::handle where) {
+    nb::object h_masked = apply_where((uint32_t) op, h, where);
+    h = h_masked;
+
     struct BlockPrefixReduceOp : TransformCallback {
         ReduceOp op;
         uint32_t block_size;
@@ -743,8 +877,115 @@ static nb::object block_prefix_reduce(ReduceOp op, nb::handle h,
 }
 
 static nb::object block_sum(nb::handle h, uint32_t block_size,
-                            std::optional<dr::string> mode) {
-    return block_reduce(ReduceOp::Add, h, block_size, mode);
+                            std::optional<dr::string> mode, nb::handle where) {
+    return block_reduce(ReduceOp::Add, h, block_size, mode, where);
+}
+
+static nb::object simd_reduce_pytree(ReduceOp op, nb::handle h,
+                                     uint32_t &block_size) {
+    struct BlockSizeOp : TraverseCallback {
+        ReduceOp op;
+        uint32_t requested, result = 0;
+
+        BlockSizeOp(ReduceOp op, uint32_t requested)
+            : op(op), requested(requested) { }
+
+        void operator()(nb::handle h) override {
+            const ArraySupplement &s = supp(h.type());
+            if ((JitBackend) s.backend == JitBackend::None)
+                nb::raise_type_error("expected a Jit-compiled array!");
+
+            // Size-1 arrays remain unchanged and don't constrain the block size
+            uint32_t index = (uint32_t) s.index(inst_ptr(h));
+            if (!index || jit_var_size(index) == 1)
+                return;
+
+            uint32_t bs = jit_var_simd_reduce_block(op, index, requested);
+            result = result ? std::min(result, bs) : bs;
+        }
+    };
+
+    struct SimdReduceOp : TransformCallback {
+        ReduceOp op;
+        uint32_t block_size;
+
+        SimdReduceOp(ReduceOp op, uint32_t block_size)
+            : op(op), block_size(block_size) { }
+
+        // Changing the size of a nested tensor would lose its shape
+        nb::handle transform_type(nb::handle tp) const override {
+            if (supp(tp).is_tensor)
+                nb::raise_type_error(
+                    "tensors are only supported as the top-level 'value' "
+                    "argument of drjit.simd_reduce()!");
+            return tp;
+        }
+
+        void operator()(nb::handle h1, nb::handle h2) override {
+            const ArraySupplement &s = supp(h1.type());
+            uint32_t bs = block_size;
+            uint64_t index = ad_var_simd_reduce(op, s.index(inst_ptr(h1)), &bs);
+            s.init_index(index, inst_ptr(h2));
+            inst_mark_ready(h2);
+            ad_var_dec_ref(index);
+        }
+    };
+
+    BlockSizeOp b(op, block_size);
+    traverse("drjit.simd_reduce", b, h);
+    block_size = b.result ? b.result : 1;
+
+    SimdReduceOp r(op, block_size);
+    return transform("drjit.simd_reduce", r, h);
+}
+
+static nb::tuple simd_reduce(ReduceOp op, nb::handle h,
+                             std::optional<uint32_t> block_size,
+                             nb::handle where) {
+    if (block_size.has_value() && block_size.value() == 0)
+        nb::raise("drjit.simd_reduce(): 'block_size' must be positive!");
+
+    nb::object h_masked = apply_where((uint32_t) op, h, where);
+    h = h_masked;
+
+    nb::handle tp = h.type();
+
+    if (is_drjit_type(tp) && supp(tp).is_tensor) {
+        const ArraySupplement &s = supp(tp);
+        dr::vector<size_t> shape = s.tensor_shape(inst_ptr(h));
+        size_t ndim = shape.size();
+
+        if (ndim == 0)
+            nb::raise("drjit.simd_reduce(): 'value' must be a tensor with at "
+                      "least one axis!");
+
+        size_t n = shape[ndim - 1];
+        uint32_t requested = block_size.value_or((uint32_t) n);
+        if (n == 0 || n > UINT32_MAX || n % requested != 0)
+            nb::raise("drjit.simd_reduce(): the block size (%u) must divide "
+                      "the length of the trailing axis (%zu)!", requested, n);
+
+        uint32_t bs = requested;
+        nb::object array = simd_reduce_pytree(
+            op, nb::steal(s.tensor_array(h.ptr())), bs);
+
+        nb::tuple_builder shape_builder(ndim);
+        for (size_t i = 0; i < ndim - 1; ++i)
+            shape_builder.put(shape[i]);
+        shape_builder.put(n / bs);
+
+        return nb::make_tuple(tp(array, shape_builder.commit()),
+                              requested / bs);
+    }
+
+    // Without a block size, the entire array is reduced
+    uint32_t bs = block_size.value_or(1u << 31);
+    nb::object result = simd_reduce_pytree(op, h, bs);
+
+    if (block_size.has_value())
+        return nb::make_tuple(result, block_size.value() / bs);
+    else
+        return nb::make_tuple(result, nb::none());
 }
 
 /// Returns the shape that ``sum(x, axis, keepdims)`` would produce for an
@@ -802,7 +1043,10 @@ static std::optional<dr::vector<size_t>> reduction_output_shape(
 /// when the default axis is requested *or* when ``shape[1:]`` is
 /// trivial.
 static nb::object norm_impl(nb::handle h, nb::handle axis, nb::handle mode,
-                            bool keepdims, bool sqrt_wrap) {
+                            bool keepdims, bool sqrt_wrap, nb::handle where) {
+    nb::object h_masked = apply_where((uint32_t) ReduceOp::Add, h, where);
+    h = h_masked;
+
     auto wrap = [sqrt_wrap](nb::object v) -> nb::object {
         return sqrt_wrap ? array_module.attr("sqrt")(v) : v;
     };
@@ -844,68 +1088,69 @@ static nb::object norm_impl(nb::handle h, nb::handle axis, nb::handle mode,
     }
 
     nb::object sq = array_module.attr("square")(h);
-    return wrap(sum(sq, axis, mode, keepdims));
+    return wrap(sum(sq, axis, mode, keepdims, Py_True));
 }
 
 
 void export_reduce(nb::module_ & m) {
-    m.def("reduce", &reduce_py, "op"_a, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_reduce,
-          nb::sig("def reduce(op: ReduceOp, value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("all", &all, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, doc_all,
-          nb::sig("def all(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False) -> object"))
-     .def("any", &any, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, doc_any,
-          nb::sig("def any(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False) -> object"))
-     .def("none", &none, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, doc_none,
-          nb::sig("def none(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False) -> object"))
-     .def("count", &count, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, doc_count,
-          nb::sig("def count(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False) -> object"))
-     .def("sum", &sum, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_sum,
-          nb::sig("def sum(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("prod", &prod, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_prod,
-          nb::sig("def prod(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("min", &min, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_min,
-          nb::sig("def min(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("max", &max, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_max,
-          nb::sig("def max(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("mean", &mean, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_mean,
-          nb::sig("def mean(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("prefix_reduce", &prefix_reduce, "op"_a, "value"_a, "axis"_a = 0, "exclusive"_a = true, "reverse"_a = false, doc_prefix_reduce,
-          nb::sig("def prefix_reduce(op: ReduceOp, value: T, axis: int | tuple[int, ...] = 0, exclusive: bool = True, reverse: bool = False) -> T"))
-     .def("dot", &dot, doc_dot)
+    m.def("reduce", &reduce_py, "op"_a, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_reduce,
+          nb::sig("def reduce(op: ReduceOp, value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("all", &all, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, "where"_a = true, doc_all,
+          nb::sig("def all(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("any", &any, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, "where"_a = true, doc_any,
+          nb::sig("def any(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("none", &none, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, "where"_a = true, doc_none,
+          nb::sig("def none(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("count", &count, "value"_a, "axis"_a.none() = nb::ellipsis(), "keepdims"_a = false, "where"_a = true, doc_count,
+          nb::sig("def count(value: object, axis: int | tuple[int, ...] | ... | None = ..., keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("sum", &sum, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_sum,
+          nb::sig("def sum(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("prod", &prod, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_prod,
+          nb::sig("def prod(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("min", &min, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_min,
+          nb::sig("def min(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("max", &max, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_max,
+          nb::sig("def max(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("mean", &mean, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_mean,
+          nb::sig("def mean(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("prefix_reduce", &prefix_reduce, "op"_a, "value"_a, "axis"_a = 0, "exclusive"_a = true, "reverse"_a = false, "where"_a = true, doc_prefix_reduce,
+          nb::sig("def prefix_reduce(op: ReduceOp, value: T, axis: int | tuple[int, ...] = 0, exclusive: bool = True, reverse: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> T"))
+     .def("dot", &dot, "arg0"_a, "arg1"_a, "where"_a = true, doc_dot)
      .def("abs_dot",
-          [](nb::handle h0, nb::handle h1) -> nb::object {
-              return array_module.attr("abs")(
-                  array_module.attr("dot")(h0, h1));
-          }, doc_abs_dot)
+          [](nb::handle h0, nb::handle h1, nb::handle where) -> nb::object {
+              return array_module.attr("abs")(dot(h0, h1, where));
+          }, "arg0"_a, "arg1"_a, "where"_a = true, doc_abs_dot)
      .def("norm",
-          [](nb::handle h, nb::handle axis, nb::handle mode, bool keepdims) -> nb::object {
-              return norm_impl(h, axis, mode, keepdims, /* sqrt_wrap = */ true);
-          }, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_norm,
-          nb::sig("def norm(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
+          [](nb::handle h, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) -> nb::object {
+              return norm_impl(h, axis, mode, keepdims, /* sqrt_wrap = */ true, where);
+          }, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_norm,
+          nb::sig("def norm(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
      .def("squared_norm",
-          [](nb::handle h, nb::handle axis, nb::handle mode, bool keepdims) -> nb::object {
-              return norm_impl(h, axis, mode, keepdims, /* sqrt_wrap = */ false);
-          }, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, doc_squared_norm,
-          nb::sig("def squared_norm(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False) -> object"))
-     .def("block_prefix_reduce", &block_prefix_reduce, "op"_a, "value"_a, "block_size"_a, "exclusive"_a = true, "reverse"_a = false,
+          [](nb::handle h, nb::handle axis, nb::handle mode, bool keepdims, nb::handle where) -> nb::object {
+              return norm_impl(h, axis, mode, keepdims, /* sqrt_wrap = */ false, where);
+          }, "value"_a, "axis"_a.none() = nb::ellipsis(), "mode"_a = nb::none(), "keepdims"_a = false, "where"_a = true, doc_squared_norm,
+          nb::sig("def squared_norm(value: object, axis: int | tuple[int, ...] | ... | None = ..., mode: str | None = None, keepdims: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> object"))
+     .def("block_prefix_reduce", &block_prefix_reduce, "op"_a, "value"_a, "block_size"_a, "exclusive"_a = true, "reverse"_a = false, "where"_a = true,
           doc_block_prefix_reduce,
-          nb::sig("def block_prefix_reduce(op: ReduceOp, value: ArrayT, block_size: int, exclusive: bool = True, reverse: bool = False) -> ArrayT"))
-     .def("block_reduce", &block_reduce, "op"_a, "value"_a, "block_size"_a, "mode"_a = nb::none(), doc_block_reduce,
-          nb::sig("def block_reduce(op: ReduceOp, value: T, block_size: int, mode: Literal['evaluated', 'symbolic', None] = None) -> T"))
-     .def("block_sum", &block_sum, "value"_a, "block_size"_a, "mode"_a = nb::none(), doc_block_sum,
-          nb::sig("def block_sum(value: T, block_size: int, mode: Literal['evaluated', 'symbolic', None] = None) -> T"))
+          nb::sig("def block_prefix_reduce(op: ReduceOp, value: ArrayT, block_size: int, exclusive: bool = True, reverse: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> ArrayT"))
+     .def("block_reduce", &block_reduce, "op"_a, "value"_a, "block_size"_a, "mode"_a = nb::none(), "where"_a = true, doc_block_reduce,
+          nb::sig("def block_reduce(op: ReduceOp, value: T, block_size: int, mode: Literal['evaluated', 'symbolic', 'simd', None] = None, where: ArrayBase | Sequence[bool] | bool = True) -> T"))
+     .def("block_sum", &block_sum, "value"_a, "block_size"_a, "mode"_a = nb::none(), "where"_a = true, doc_block_sum,
+          nb::sig("def block_sum(value: T, block_size: int, mode: Literal['evaluated', 'symbolic', 'simd', None] = None, where: ArrayBase | Sequence[bool] | bool = True) -> T"))
+     .def("simd_reduce", &simd_reduce, "op"_a, "value"_a, "block_size"_a = nb::none(), "where"_a = true, doc_simd_reduce,
+          nb::sig("def simd_reduce(op: ReduceOp, value: T, block_size: int | None = None, where: ArrayBase | Sequence[bool] | bool = True) -> tuple[T, int | None]"))
      .def("compress", &compress, doc_compress)
-     .def("cumsum", [](nb::handle value, nb::handle axis, bool reverse) {
-             return prefix_reduce(ReduceOp::Add, value, axis, false, reverse);
-          }, "value"_a, "axis"_a = 0, "reverse"_a = false, doc_cumsum,
-          nb::sig("def cumsum(value: T, axis: Union[int, tuple[int, ...]] = 0, reverse: bool = False) -> T"))
-     .def("prefix_sum", [](nb::handle value, nb::handle axis, bool reverse) {
-             return prefix_reduce(ReduceOp::Add, value, axis, true, reverse);
-          }, "value"_a, "axis"_a = 0, "reverse"_a = false, doc_prefix_sum,
-          nb::sig("def prefix_sum(value: T, axis: Union[int, tuple[int, ...]] = 0, reverse: bool = False) -> T"))
+     .def("cumsum", [](nb::handle value, nb::handle axis, bool reverse, nb::handle where) {
+             return prefix_reduce(ReduceOp::Add, value, axis, false, reverse, where);
+          }, "value"_a, "axis"_a = 0, "reverse"_a = false, "where"_a = true, doc_cumsum,
+          nb::sig("def cumsum(value: T, axis: Union[int, tuple[int, ...]] = 0, reverse: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> T"))
+     .def("prefix_sum", [](nb::handle value, nb::handle axis, bool reverse, nb::handle where) {
+             return prefix_reduce(ReduceOp::Add, value, axis, true, reverse, where);
+          }, "value"_a, "axis"_a = 0, "reverse"_a = false, "where"_a = true, doc_prefix_sum,
+          nb::sig("def prefix_sum(value: T, axis: Union[int, tuple[int, ...]] = 0, reverse: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> T"))
      .def("block_prefix_sum",
-          [](nb::handle value, uint32_t block_size, bool exclusive, bool reverse) {
-              return block_prefix_reduce(ReduceOp::Add, value, block_size, exclusive, reverse);
-          }, "value"_a, "block_size"_a, "exclusive"_a = true, "reverse"_a = false, doc_block_prefix_sum,
-          nb::sig("def block_prefix_sum(value: T, block_size: int, exclusive: bool = True, reverse: bool = False) -> T"));
+          [](nb::handle value, uint32_t block_size, bool exclusive, bool reverse, nb::handle where) {
+              return block_prefix_reduce(ReduceOp::Add, value, block_size, exclusive, reverse, where);
+          }, "value"_a, "block_size"_a, "exclusive"_a = true, "reverse"_a = false, "where"_a = true, doc_block_prefix_sum,
+          nb::sig("def block_prefix_sum(value: T, block_size: int, exclusive: bool = True, reverse: bool = False, where: ArrayBase | Sequence[bool] | bool = True) -> T"));
 }

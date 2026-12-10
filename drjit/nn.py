@@ -3,7 +3,6 @@ import drjit
 import sys
 from collections.abc import MutableMapping
 from .hashgrid import HashGridEncoding, PermutoEncoding
-from . import hashgrid
 
 if sys.version_info < (3, 11):
     from typing_extensions import Tuple, Sequence, Union, Type, TypeAlias, Optional, Any, Dict, Iterator, TypeVar
@@ -417,9 +416,9 @@ class Linear(Module):
     specifying ``bias=False``.
 
     The method :py:func:`Module.alloc` initializes the underlying coefficient
-    storage with random weights following a uniform Xavier initialization,
-    i.e., uniform variates on the interval :math:`[-k,k]` where
-    :math:`k=1/\sqrt{\texttt{out\_features}}`.
+    storage with random weights following the PyTorch convention for linear
+    layers, i.e., uniform variates on the interval :math:`[-k,k]` where
+    :math:`k=1/\sqrt{\texttt{in\_features}}`.
     """
     config: Tuple[int, int, bool]
     weights: TensorOrViewOrNone
@@ -488,8 +487,8 @@ class Linear(Module):
                                "size. You must specify the input size to drjit.nn.Module.alloc().")
 
         result = Linear(in_features, out_features, bias)
-        # Xavier (uniform) initialization, matches PyTorch
-        scale = drjit.sqrt(1 / out_features)
+        # Uniform initialization with fan-in scaling, matches PyTorch
+        scale = drjit.sqrt(1 / in_features)
         Float32 = drjit.float32_array_t(dtype)
         samples = rng.random(Float32, (out_features, in_features))
         result.weights = dtype(drjit.fma(samples, 2, -1) * scale)
@@ -518,8 +517,8 @@ def _tri_encode_tensor(arg, O, shift):
     out = drjit.empty(tensor_tp, (C * 2 * O, N))
     for i in range(O):
         s, c = _sincos_tri(drjit.fma(arg, 2.0 ** i, shift * i))
-        out[2 * i::2 * O, :] = s.array
-        out[2 * i + 1::2 * O, :] = c.array
+        out[2 * i::2 * O, :] = s
+        out[2 * i + 1::2 * O, :] = c
     return out
 
 
@@ -568,13 +567,13 @@ def _sin_encode_tensor(arg, O, shift):
         return drjit.zeros(tensor_tp, (0, N))
     out = drjit.empty(tensor_tp, (C * 2 * O, N))
     s, c = drjit.sincos(arg * (2 * drjit.pi))
-    out[0::2 * O, :] = s.array
-    out[1::2 * O, :] = c.array
+    out[0::2 * O, :] = s
+    out[1::2 * O, :] = c
     rots = _sin_encode_rotations(shift, O)
     for i in range(1, O):
         s, c = _sin_encode_step(s, c, rots[i - 1] if rots else None)
-        out[2 * i::2 * O, :] = s.array
-        out[2 * i + 1::2 * O, :] = c.array
+        out[2 * i::2 * O, :] = s
+        out[2 * i + 1::2 * O, :] = c
     return out
 
 
@@ -735,7 +734,7 @@ class HashEncodingLayer(Module):
 
     def __init__(
         self,
-        encoding: hashgrid.HashEncoding,
+        encoding: drjit.hashgrid.HashEncoding,
     ) -> None:
         self.encoding = encoding
 
@@ -750,7 +749,7 @@ class HashEncodingLayer(Module):
 
     @property
     def data(self):
-        self.encoding.data
+        return self.encoding.data
 
     def __repr__(self) -> str:
         return self.encoding.__repr__()

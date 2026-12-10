@@ -152,7 +152,7 @@ def _class_members(name):
         else:
             continue
         # Keep ``__init__`` and operator dunders (``__add__`` etc.), but drop
-        # private helpers such as ``_traverse_1_cb_ro``.
+        # private helpers such as ``_traverse_cb``.
         if member.startswith("_") and not (
             member.startswith("__") and member.endswith("__")
         ):
@@ -225,6 +225,19 @@ class DrjitNamespace(Directive):
                     out += [""]
         self.state_machine.insert_input(out, f"<drjit-namespace {module}>")
         return []
+
+
+# Sphinx 8.1 cannot parse PEP 646 unpacking (``*Ts``) in signatures. Rewrite it
+# as ``Unpack[Ts]``. Wrapping autodoc is needed because the
+# ``autodoc-process-signature`` event skips the signatures of overloads.
+from sphinx.ext.autodoc import DocstringSignatureMixin
+
+_format_signature = DocstringSignatureMixin.format_signature
+
+def _format_signature_unpack(self, **kwargs):
+    return _format_signature(self, **kwargs).replace('*Ts', 'typing.Unpack[Ts]')
+
+DocstringSignatureMixin.format_signature = _format_signature_unpack
 
 
 def setup(app):
